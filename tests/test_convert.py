@@ -90,3 +90,36 @@ def test_missing_output_raises(tmp_path):
 
     with pytest.raises(ConversionError):
         convert_to_pdf(Path(tmp_path / "x.xlsx"), tmp_path, sys.executable, timeout=30)
+
+
+def test_rejects_non_ascii_stamp(callbacks):
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/convert", headers=KEY,
+            data={"job_id": "abc", "callback_url": "http://django/callback/", "stamp_text": "Łączenie"},
+            files={"file": ("plik.xlsx", b"x", "application/octet-stream")},
+        )
+    assert response.status_code == 400
+    assert callbacks == []
+
+
+def test_stamp_is_added_to_converted_pdf(callbacks, monkeypatch, tmp_path):
+    from tests.test_stamp import decode_first_page, make_pdf
+
+    def fake_convert(source, out_dir, soffice, timeout):
+        pdf = out_dir / "source.pdf"
+        make_pdf(pdf, pages=1)
+        return pdf
+
+    monkeypatch.setattr(main, "convert_to_pdf", fake_convert)
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/convert", headers=KEY,
+            data={"job_id": "abc", "callback_url": "http://django/callback/",
+                  "stamp_text": "BGSDOC|INS-0001|3|A|B|C", "stamp_label": "INS-0001 v3"},
+            files={"file": ("plik.xlsx", b"x", "application/octet-stream")},
+        )
+    assert response.status_code == 202
+    result = tmp_path / "result.pdf"
+    result.write_bytes(callbacks[0]["pdf"])
+    assert decode_first_page(result)[0] == "BGSDOC|INS-0001|3|A|B|C"
