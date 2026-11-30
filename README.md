@@ -10,6 +10,16 @@ Używa go moduł BGS::DOC w Django.
 3. Wynik wraca `POST`-em na `callback_url`: `status=done` + plik `pdf` albo `status=failed` + `error`.
    Gdy Django nie odpowiada (5xx / brak połączenia), callback jest ponawiany (`CONVERTER_CALLBACK_RETRIES`).
 
+Gdy Django poda `stamp_text` (ASCII), na 1. stronie PDF w prawym górnym rogu dorysowywany jest wektorowy kod
+DataMatrix (~15 mm) z podpisem `stamp_label`. Django wysyła np. `BGSDOC|INS-0006|2|Rodzina|Operacja|Faza` –
+po zeskanowaniu strona `/sprawdz` w BGS mówi, czy wydruk jest aktualny. Biblioteki: ppf-datamatrix (MIT),
+pypdf (BSD), reportlab (BSD) – czysty Python, bez natywnych zależności.
+
+Ukryte arkusze nie trafiają do PDF. LibreOffice drukuje ukryty arkusz tylko wtedy, gdy ma on obszar wydruku
+albo jest aktywną zakładką. Dlatego przed konwersją (`.xlsx`/`.xlsm`) w kopii pliku usuwamy obszary wydruku
+ukrytych arkuszy i przenosimy aktywną zakładkę na widoczny arkusz. Same arkusze zostają w pliku, więc formuły,
+które się do nich odwołują, liczą się jak w Excelu.
+
 Django oznacza wersję jako „w toku”, a po callbacku jako „PDF gotowy” albo „Błąd konwersji”.
 Po błędzie (albo gdy zlecenie wisi dłużej niż `DOC_CONVERTER_STALE_MINUTES`) konwersję można ponowić z karty dokumentu.
 
@@ -52,7 +62,9 @@ Zlecenia trwające w chwili restartu przepadają; Django pozwoli je ponowić po 
 ## Testy
 
 ```powershell
+.\venv\Scripts\pip install -r requirements-dev.txt
 .\venv\Scripts\python -m pytest -q
 ```
 
 Test z prawdziwym LibreOffice uruchamia się tylko, gdy LibreOffice jest zainstalowany.
+Testy kodu DataMatrix renderują PDF (pypdfium2) i odczytują kod dekoderem (zxing-cpp) – to tylko zależności testowe.

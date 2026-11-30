@@ -4,7 +4,8 @@ BGS Converter – mikroserwis konwersji arkuszy (xlsx/xls/xlsm/ods) do PDF.
 Przepływ (fire & forget):
 1. Django wysyła POST /convert (plik + job_id + callback_url) → od razu 202.
 2. Konwersja w tle (LibreOffice), najwyżej CONVERTER_MAX_PARALLEL naraz.
-3. Wynik wraca POST-em na callback_url: status=done + plik PDF albo status=failed + error.
+3. Opcjonalnie na 1. stronie dorysowany jest kod DataMatrix (stamp_text) z podpisem (stamp_label).
+4. Wynik wraca POST-em na callback_url: status=done + plik PDF albo status=failed + error.
 """
 import asyncio
 import hmac
@@ -18,7 +19,8 @@ from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPE
 from starlette.concurrency import run_in_threadpool
 
 from config import settings
-from converter import SUPPORTED_EXTENSIONS, ConversionError, convert_to_pdf, find_soffice
+from converter import SUPPORTED_EXTENSIONS, ConversionError, convert_to_pdf, find_soffice, skip_hidden_sheets
+from stamp import StampError, stamp_datamatrix, validate_stamp_text
 
 logger = logging.getLogger("bgs.converter")
 
@@ -43,12 +45,22 @@ async def convert(
     file: UploadFile = File(...),
     job_id: str = Form(...),
     callback_url: str = Form(...),
+    # Opcjonalnie: treść kodu DataMatrix w prawym górnym rogu 1. strony i podpis pod nim (ASCII)
+    stamp_text: str = Form(""),
+    stamp_label: str = Form(""),
 ):
     extension = Path(file.filename or "").suffix.lower()
     if extension not in SUPPORTED_EXTENSIONS:
         raise HTTPException(status_code=400, detail=f"Nieobsługiwany typ pliku: {extension or 'brak rozszerzenia'}.")
     if not callback_url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="callback_url musi być adresem http(s).")
+    try:
+        if stamp_text:
+            validate_stamp_text(stamp_text)
+        if stamp_label:
+            validate_stamp_text(stamp_label)
+    except StampError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     work_dir = Path(tempfile.mkdtemp(prefix="bgs-convert-"))
     # Nazwa źródła stała – oryginalna nazwa nie trafia do linii poleceń, a PDF ma przewidywalną nazwę
@@ -60,7 +72,7 @@ async def convert(
         raise HTTPException(status_code=413, detail=str(exc)) from exc
 
     logger.info("Job %s accepted (%s, %d B)", job_id, file.filename, size)
-    background_tasks.add_task(_process_job, job_id, callback_url, work_dir, source)
+    background_tasks.add_task(_process_job, job_id, callback_url, work_dir, source, stamp_text, stamp_label)
     return {"job_id": job_id, "status": "accepted"}
 
 
@@ -75,7 +87,9 @@ def _save_upload(upload: UploadFile, target: Path, limit: int) -> int:
     return written
 
 
-async def _process_job(job_id: str, callback_url: str, work_dir: Path, source: Path) -> None:
+async def _process_job(
+    job_id: str, callback_url: str, work_dir: Path, source: Path, stamp_text: str = "", stamp_label: str = "",
+) -> None:
     try:
         pdf: Path | None = None
         error = ""
@@ -85,8 +99,12 @@ async def _process_job(job_id: str, callback_url: str, work_dir: Path, source: P
                 error = "Na serwerze konwertera nie znaleziono LibreOffice (soffice)."
             else:
                 try:
-                    pdf = await run_in_threadpool(convert_to_pdf, source, work_dir, soffice, settings.timeout_seconds)
-                except ConversionError as exc:
+                    printable = await run_in_threadpool(skip_hidden_sheets, source, work_dir)
+                    pdf = await run_in_threadpool(convert_to_pdf, printable, work_dir, soffice, settings.timeout_seconds)
+                    if stamp_text:
+                        await run_in_threadpool(stamp_datamatrix, pdf, stamp_text, stamp_label)
+                except (ConversionError, StampError) as exc:
+                    pdf = None  # PDF bez zamówionego kodu nie może trafić do Django jako gotowy
                     error = str(exc)
                 except Exception as exc:  # noqa: BLE001 – każdy błąd ma wrócić do Django jako „failed”
                     logger.exception("Job %s crashed", job_id)
