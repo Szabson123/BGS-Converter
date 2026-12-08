@@ -57,6 +57,44 @@ def test_stamp_follows_visible_orientation(tmp_path, pagesize, rotate):
     assert x > 0.8 and y < 0.12
 
 
+def make_header_pdf(path, title, title_size=14):
+    """Nagłówek jak w instrukcji P010a: tytuł na środku, po prawej pole „Formularz:”."""
+    buffer = io.BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=A4)
+    width, height = A4
+    pdf.setFont("Helvetica-Bold", title_size)
+    pdf.drawCentredString(300, height - 60, title)
+    pdf.setFont("Helvetica", 7)
+    pdf.drawString(455, height - 50, "Formularz:")
+    pdf.drawString(455, height - 58, "Form:")
+    pdf.drawString(455, height - 75, "Strona:")
+    pdf.showPage()
+    pdf.save()
+    path.write_bytes(buffer.getvalue())
+
+
+def test_stamp_goes_left_of_formularz(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    make_header_pdf(pdf, "LISTA MODYFIKACJI")
+    stamp_datamatrix(pdf, TEXT, "INS-0006 v2")
+
+    text, x, y = decode_first_page(pdf)
+    assert text == TEXT
+    title_end = (300 + 70) / A4[0]  # tytuł ~140 pt szerokości, wyśrodkowany na x=300
+    assert title_end < x < 455 / A4[0]  # między tytułem a „Formularz:”
+    assert y < 0.08
+
+
+def test_stamp_falls_back_to_corner_when_title_fills_gap(tmp_path):
+    pdf = tmp_path / "doc.pdf"
+    make_header_pdf(pdf, "W PROCESIE TECHNOLOGICZNYM PRODUKCJI", title_size=16)  # tytuł aż do „Formularz:”
+    stamp_datamatrix(pdf, TEXT, "INS-0006 v2")
+
+    text, x, y = decode_first_page(pdf)
+    assert text == TEXT
+    assert x > 0.85 and y < 0.03  # prawy górny róg, nad nagłówkiem
+
+
 def test_non_ascii_text_is_rejected(tmp_path):
     pdf = tmp_path / "doc.pdf"
     make_pdf(pdf)
