@@ -6,9 +6,13 @@ Przepływ (fire & forget):
 2. Konwersja w tle (LibreOffice), najwyżej CONVERTER_MAX_PARALLEL naraz.
 3. Opcjonalnie na 1. stronie dorysowany jest kod DataMatrix (stamp_text) z podpisem (stamp_label).
 4. Wynik wraca POST-em na callback_url: status=done + plik PDF albo status=failed + error.
+
+POST /footer (synchronicznie): gotowy PDF + title + entries (JSON) → ten sam PDF z tabelką zatwierdzeń na każdej stronie.
+Django woła to po zatwierdzeniu wersji przez wszystkie sekcje (bez LibreOffice – trwa ułamek sekundy).
 """
 import asyncio
 import hmac
+import json
 import logging
 import shutil
 import tempfile
@@ -16,10 +20,12 @@ from pathlib import Path
 
 import httpx
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, status
+from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 
 from config import settings
 from converter import SUPPORTED_EXTENSIONS, ConversionError, convert_to_pdf, find_soffice, skip_hidden_sheets
+from footer import Entry, add_approval_footer, validate_footer
 from stamp import StampError, stamp_datamatrix, validate_stamp_text
 
 logger = logging.getLogger("bgs.converter")
@@ -74,6 +80,39 @@ async def convert(
     logger.info("Job %s accepted (%s, %d B)", job_id, file.filename, size)
     background_tasks.add_task(_process_job, job_id, callback_url, work_dir, source, stamp_text, stamp_label)
     return {"job_id": job_id, "status": "accepted"}
+
+
+@app.post("/footer", dependencies=[Depends(require_api_key)])
+async def footer(file: UploadFile = File(...), title: str = Form(""), entries: str = Form(...)):
+    """entries: JSON – lista {"label": "Engineering", "name": "Anna Nowak", "date": "09.12.2026"}."""
+    try:
+        items = json.loads(entries)
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise ValueError
+        parsed = [Entry(str(item.get("label", "")), str(item.get("name", "")), str(item.get("date", "")))
+                  for item in items]
+        validate_footer(title, parsed)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="entries musi być listą JSON obiektów {label, name, date}.") from exc
+    except StampError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    work_dir = Path(tempfile.mkdtemp(prefix="bgs-footer-"))
+    try:
+        pdf = work_dir / "document.pdf"
+        try:
+            await run_in_threadpool(_save_upload, file, pdf, settings.max_upload_mb * 1024 * 1024)
+        except ValueError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        if not pdf.read_bytes()[:5] == b"%PDF-":
+            raise HTTPException(status_code=400, detail="Przesłany plik nie jest PDF.")
+        try:
+            await run_in_threadpool(add_approval_footer, pdf, title, parsed, settings.footer_font)
+        except StampError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return Response(content=pdf.read_bytes(), media_type="application/pdf")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 def _save_upload(upload: UploadFile, target: Path, limit: int) -> int:
